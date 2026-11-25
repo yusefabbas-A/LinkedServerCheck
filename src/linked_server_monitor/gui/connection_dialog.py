@@ -106,7 +106,11 @@ class ConnectionDialog(QDialog):
 
         self._test_method_combo = QComboBox()
         self._test_method_combo.addItem(
-            "sp_testlinkedserver (Recommended)",
+            "4-Part Query (QUOTENAME + sys.databases)",
+            TestMethod.FOUR_PART_QUERY.value,
+        )
+        self._test_method_combo.addItem(
+            "sp_testlinkedserver",
             TestMethod.SP_TESTLINKEDSERVER.value,
         )
         self._test_method_combo.addItem(

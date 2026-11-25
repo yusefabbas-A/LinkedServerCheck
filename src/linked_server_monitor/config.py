@@ -30,6 +30,7 @@ class CheckStatus(str, Enum):
 class TestMethod(str, Enum):
     """Remote connectivity test strategies."""
 
+    FOUR_PART_QUERY = "four_part_query"
     SP_TESTLINKEDSERVER = "sp_testlinkedserver"
     OPENQUERY = "OPENQUERY"
 
