@@ -404,36 +404,45 @@ class MainWindow(QMainWindow):
         )
 
     def _on_run_all_checks(self) -> None:
+        """Run the T-SQL cursor engine for all discovered linked servers (batch path)."""
         if not self._discovered_servers or self._check_runner.is_running:
             return
-        names = [s.name for s in self._discovered_servers]
-        self._start_check_batch(names)
+        all_names = [s.name for s in self._discovered_servers]
+        started = self._check_runner.start_batch_check(
+            config=self._settings.connection,
+            all_server_names=all_names,
+        )
+        if started:
+            self._update_button_states()
+            self._status_bar.showMessage(
+                f"Batch connectivity check running — {len(all_names)} linked server(s)..."
+            )
 
     def _on_run_selected_checks(self) -> None:
+        """Run parallel single-server checks for the user's current table selection."""
         if self._check_runner.is_running:
             return
         selected_rows = self._table_view.selectionModel().selectedRows()
         if not selected_rows:
             QMessageBox.information(self, "No Selection", "Select one or more linked servers first.")
             return
-        names = []
+        names: List[str] = []
         for proxy_idx in selected_rows:
             src_idx = self._proxy_model.mapToSource(proxy_idx)
             res = self._table_model.result_at(src_idx.row())
             if res:
                 names.append(res.server_name)
         if names:
-            self._start_check_batch(names)
-
-    def _start_check_batch(self, server_names: List[str]) -> None:
-        started = self._check_runner.start_checks(
-            config=self._settings.connection,
-            server_names=server_names,
-            test_method=self._settings.test_method,
-        )
-        if started:
-            self._update_button_states()
-            self._status_bar.showMessage(f"Running connectivity checks on {len(server_names)} server(s)...")
+            started = self._check_runner.start_selected_checks(
+                config=self._settings.connection,
+                server_names=names,
+                test_method=self._settings.test_method,
+            )
+            if started:
+                self._update_button_states()
+                self._status_bar.showMessage(
+                    f"Running connectivity checks on {len(names)} selected server(s)..."
+                )
 
     def _on_server_check_started(self, server_name: str) -> None:
         self._table_model.mark_checking(server_name)

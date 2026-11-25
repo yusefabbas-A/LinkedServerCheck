@@ -20,8 +20,17 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import AppSettings, AuthMode, ConnectionConfig, TestMethod
-from ..db.connection import get_available_sql_drivers
+from ..db.connection import get_available_sql_drivers, get_recommended_driver, is_legacy_driver
 from .workers import TestConnectionWorker
+
+_LEGACY_WARNING = (
+    "⚠  Legacy driver detected: '{driver}'\n"
+    "This driver uses DBNETLIB which does not support TLS (SSL). "
+    "If the connection fails with an SSL error, switch to "
+    "'ODBC Driver 18 for SQL Server'."
+)
+
+_LEGACY_WARNING_STYLE = "color: #92400E; background: #FEF3C7; border: 1px solid #F59E0B; border-radius: 4px; padding: 6px; font-size: 11px;"
 
 
 class ConnectionDialog(QDialog):
@@ -30,12 +39,16 @@ class ConnectionDialog(QDialog):
     def __init__(self, settings: AppSettings, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("SQL Server Connection & Monitoring Settings")
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(540)
         self._settings = settings
         self._pool = QThreadPool(self)
 
         self._build_ui()
         self._populate_from_settings(settings)
+
+    # ------------------------------------------------------------------
+    # UI construction
+    # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -53,13 +66,23 @@ class ConnectionDialog(QDialog):
         self._database_edit = QLineEdit("master")
         form.addRow("Database:", self._database_edit)
 
+        # Driver selector — modern drivers always listed before legacy ones
         self._driver_combo = QComboBox()
         drivers = get_available_sql_drivers()
-        if "ODBC Driver 18 for SQL Server" not in drivers:
+        # Ensure at least ODBC Driver 18 appears as a typed option even if not installed
+        if not any(is_legacy_driver(d) is False and "18" in d for d in drivers):
             drivers.insert(0, "ODBC Driver 18 for SQL Server")
         self._driver_combo.addItems(drivers)
         self._driver_combo.setEditable(True)
+        self._driver_combo.currentTextChanged.connect(self._on_driver_changed)
         form.addRow("ODBC Driver:", self._driver_combo)
+
+        # Inline driver warning (hidden by default)
+        self._driver_warning = QLabel("")
+        self._driver_warning.setWordWrap(True)
+        self._driver_warning.setStyleSheet(_LEGACY_WARNING_STYLE)
+        self._driver_warning.setVisible(False)
+        form.addRow("", self._driver_warning)
 
         self._auth_combo = QComboBox()
         self._auth_combo.addItems([AuthMode.WINDOWS.value, AuthMode.SQL_SERVER.value])
@@ -75,17 +98,35 @@ class ConnectionDialog(QDialog):
         self._password_edit.setPlaceholderText("Kept in memory only (never saved to disk)")
         form.addRow("Password:", self._password_edit)
 
-        # TLS / Encrypt options for ODBC Driver 18
+        # TLS / Encrypt — "optional" is safe for both modern and legacy drivers
         tls_row = QHBoxLayout()
         self._encrypt_combo = QComboBox()
-        self._encrypt_combo.addItems(["yes", "no", "strict"])
+        self._encrypt_combo.addItems(["optional", "yes", "no", "strict"])
+        self._encrypt_combo.setToolTip(
+            "optional — TLS when server supports it (safe for all drivers)\n"
+            "yes      — TLS required; needs ODBC Driver 13/17/18\n"
+            "strict   — TLS + cert validation; needs ODBC Driver 18\n"
+            "no       — No TLS (dev/isolated environments only)"
+        )
         self._trust_cert_check = QCheckBox("Trust Server Certificate")
+        self._trust_cert_check.setToolTip(
+            "Skip SQL Server TLS certificate validation.\n"
+            "Safe for internal/dev servers; disable on internet-facing connections."
+        )
         tls_row.addWidget(QLabel("Encrypt:"))
         tls_row.addWidget(self._encrypt_combo)
-        tls_row.addSpacing(12)
+        tls_row.addSpacing(14)
         tls_row.addWidget(self._trust_cert_check)
         tls_row.addStretch()
         form.addRow("TLS / Encryption:", tls_row)
+
+        # TLS not supported note (shown for legacy driver)
+        self._tls_legacy_note = QLabel(
+            "ℹ  Encrypt and Trust Server Certificate are ignored for the legacy driver."
+        )
+        self._tls_legacy_note.setStyleSheet("color: #64748B; font-size: 11px;")
+        self._tls_legacy_note.setVisible(False)
+        form.addRow("", self._tls_legacy_note)
 
         root.addWidget(conn_group)
 
@@ -146,10 +187,15 @@ class ConnectionDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
+    # ------------------------------------------------------------------
+    # Populate / sync helpers
+    # ------------------------------------------------------------------
+
     def _populate_from_settings(self, settings: AppSettings) -> None:
         conn = settings.connection
         self._server_edit.setText(conn.server)
         self._database_edit.setText(conn.database or "master")
+
         idx = self._driver_combo.findText(conn.driver)
         if idx >= 0:
             self._driver_combo.setCurrentIndex(idx)
@@ -163,6 +209,8 @@ class ConnectionDialog(QDialog):
         enc_idx = self._encrypt_combo.findText(conn.encrypt)
         if enc_idx >= 0:
             self._encrypt_combo.setCurrentIndex(enc_idx)
+        else:
+            self._encrypt_combo.setCurrentIndex(0)  # fall back to "optional"
         self._trust_cert_check.setChecked(conn.trust_server_certificate)
 
         self._conn_timeout_spin.setValue(conn.connection_timeout)
@@ -175,24 +223,57 @@ class ConnectionDialog(QDialog):
         self._save_history_check.setChecked(settings.save_history)
 
         self._on_auth_changed(self._auth_combo.currentText())
+        # Trigger driver warning evaluation after all controls are populated
+        self._on_driver_changed(self._driver_combo.currentText())
+
+    def _on_driver_changed(self, driver_name: str) -> None:
+        """Show/hide the legacy driver warning and TLS controls reactively."""
+        legacy = is_legacy_driver(driver_name.strip())
+
+        # Warning banner
+        if legacy and driver_name.strip():
+            self._driver_warning.setText(_LEGACY_WARNING.format(driver=driver_name.strip()))
+            self._driver_warning.setVisible(True)
+        else:
+            self._driver_warning.setVisible(False)
+
+        # TLS controls
+        self._encrypt_combo.setEnabled(not legacy)
+        self._trust_cert_check.setEnabled(not legacy)
+        self._tls_legacy_note.setVisible(legacy)
+
+        # Auto-tune: when switching back to a modern driver restore sensible defaults
+        if not legacy:
+            if self._encrypt_combo.currentText() not in ("optional", "yes", "no", "strict"):
+                self._encrypt_combo.setCurrentText("optional")
 
     def _on_auth_changed(self, text: str) -> None:
         is_sql = text == AuthMode.SQL_SERVER.value
         self._username_edit.setEnabled(is_sql)
         self._password_edit.setEnabled(is_sql)
 
+    # ------------------------------------------------------------------
+    # Build / validate / accept
+    # ------------------------------------------------------------------
+
     def _build_connection_config(self) -> ConnectionConfig:
         auth_mode = AuthMode(self._auth_combo.currentText())
+        driver = self._driver_combo.currentText().strip() or "ODBC Driver 18 for SQL Server"
+        # For legacy drivers encrypt is not sent; store "no" so the config is honest
+        if is_legacy_driver(driver):
+            encrypt = "no"
+        else:
+            encrypt = self._encrypt_combo.currentText()
         return ConnectionConfig(
             server=self._server_edit.text().strip(),
             database=self._database_edit.text().strip() or "master",
             auth_mode=auth_mode,
             username=self._username_edit.text().strip(),
             password=self._password_edit.text(),
-            driver=self._driver_combo.currentText().strip() or "ODBC Driver 18 for SQL Server",
+            driver=driver,
             connection_timeout=self._conn_timeout_spin.value(),
             query_timeout=self._query_timeout_spin.value(),
-            encrypt=self._encrypt_combo.currentText(),
+            encrypt=encrypt,
             trust_server_certificate=self._trust_cert_check.isChecked(),
         )
 
@@ -212,7 +293,7 @@ class ConnectionDialog(QDialog):
 
         self._test_btn.setEnabled(False)
         self._test_status_label.setStyleSheet("color: #B45309;")
-        self._test_status_label.setText("Testing connection...")
+        self._test_status_label.setText("Testing connection…")
 
         worker = TestConnectionWorker(cfg)
         worker.signals.finished.connect(self._on_test_finished)
@@ -226,7 +307,11 @@ class ConnectionDialog(QDialog):
             self._test_status_label.setText(message)
         else:
             self._test_status_label.setStyleSheet("color: #B91C1C;")
-            self._test_status_label.setText(f"Failed: {message}")
+            # Show full actionable message in a scrollable dialog for DBNETLIB errors
+            short = message.split("\n")[0]
+            self._test_status_label.setText(f"Failed: {short}")
+            if len(message) > len(short) + 2:
+                QMessageBox.critical(self, "Connection Failed", message)
 
     def _on_accept(self) -> None:
         cfg = self._build_connection_config()

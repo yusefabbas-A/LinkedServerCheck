@@ -59,6 +59,75 @@ class DiscoveryWorker(QRunnable):
             self.signals.error.emit(str(exc))
 
 
+# ---------------------------------------------------------------------------
+# Batch check worker — runs the full T-SQL cursor engine in a single
+# connection and streams per-server results back to the GUI via signals.
+# ---------------------------------------------------------------------------
+
+class _BatchCheckSignals(QObject):
+    """Signals for BatchCheckWorker."""
+
+    server_started = Signal(str)        # emitted just before each server is checked
+    server_finished = Signal(object)    # emitted with a CheckResult after each server
+    batch_finished = Signal(list)       # emitted with all CheckResult objects when done
+    error = Signal(str)                 # emitted if the batch itself cannot start
+
+
+class BatchCheckWorker(QRunnable):
+    """Runs the T-SQL cursor batch engine on a single background thread.
+
+    The T-SQL engine (`test_all_servers`) handles its own TRY/CATCH per linked
+    server, so one failed server never aborts the remaining checks.  As each
+    CheckResult arrives it is forwarded to the GUI thread immediately via Qt
+    signals so the table row colours update in real time.
+    """
+
+    def __init__(
+        self,
+        config: ConnectionConfig,
+        all_server_names: Sequence[str],
+        cancel_event: threading.Event,
+        signals: _BatchCheckSignals,
+    ) -> None:
+        super().__init__()
+        self._config = config
+        self._all_server_names = list(all_server_names)
+        self._cancel_event = cancel_event
+        self._signals = signals
+
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            return
+
+        # Emit "CHECKING" state for every server before the batch starts so
+        # the table turns yellow immediately.
+        for name in self._all_server_names:
+            if self._cancel_event.is_set():
+                return
+            self._signals.server_started.emit(name)
+
+        try:
+            manager = DatabaseConnectionManager(self._config)
+            tester = LinkedServerTester(manager)
+            results: List[CheckResult] = tester.test_all_servers()
+        except Exception as exc:
+            logger.exception("Batch connectivity check failed: %s", exc)
+            self._signals.error.emit(str(exc))
+            return
+
+        if self._cancel_event.is_set():
+            return
+
+        for result in results:
+            self._signals.server_finished.emit(result)
+
+        self._signals.batch_finished.emit(results)
+
+
+# ---------------------------------------------------------------------------
+# Single-server parallel check worker (used for "Run Selected" checks only)
+# ---------------------------------------------------------------------------
+
 class _SingleServerCheckTask(QRunnable):
     """Tests a single linked server on a worker thread."""
 
@@ -68,7 +137,7 @@ class _SingleServerCheckTask(QRunnable):
         server_name: str,
         test_method: TestMethod,
         cancel_event: threading.Event,
-        signals: _CheckTaskSignals,
+        signals: _SingleCheckSignals,
     ) -> None:
         super().__init__()
         self._config = config
@@ -87,13 +156,28 @@ class _SingleServerCheckTask(QRunnable):
         self._signals.completed.emit(result)
 
 
-class _CheckTaskSignals(QObject):
+class _SingleCheckSignals(QObject):
     started = Signal(str)
     completed = Signal(object)
 
 
+# ---------------------------------------------------------------------------
+# CheckRunner — unified coordinator exposed to MainWindow
+# ---------------------------------------------------------------------------
+
 class CheckRunner(QObject):
-    """Coordinates parallel background connectivity checks for a list of servers."""
+    """Coordinates background connectivity checks.
+
+    - **Full-batch mode** (`start_batch_check`): uses `BatchCheckWorker` to
+      run the T-SQL cursor engine in one connection — one failed linked server
+      never aborts the rest.
+    - **Selected-server mode** (`start_selected_checks`): fans out to
+      `_SingleServerCheckTask` workers running in parallel, using `test_server`
+      with the configured `TestMethod`.
+
+    Both modes emit the same three signals so `MainWindow` has a uniform
+    interface regardless of the check path taken.
+    """
 
     server_started = Signal(str)
     server_finished = Signal(object)
@@ -108,7 +192,12 @@ class CheckRunner(QObject):
         self._pending_count = 0
         self._results: List[CheckResult] = []
         self._running = False
-        self._task_signals: _CheckTaskSignals | None = None
+        self._batch_signals: _BatchCheckSignals | None = None
+        self._single_signals: _SingleCheckSignals | None = None
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
     @property
     def is_running(self) -> bool:
@@ -117,13 +206,48 @@ class CheckRunner(QObject):
     def set_max_workers(self, max_workers: int) -> None:
         self._pool.setMaxThreadCount(max(1, max_workers))
 
-    def start_checks(
+    def start_batch_check(
+        self,
+        config: ConnectionConfig,
+        all_server_names: Sequence[str],
+    ) -> bool:
+        """Run the T-SQL cursor engine for all linked servers (preferred path).
+
+        One connection, one batch, independent TRY/CATCH per server.
+        Returns False if a check is already running or the list is empty.
+        """
+        if self._running or not all_server_names:
+            return False
+
+        self._cancel_event.clear()
+        self._results = []
+        self._running = True
+
+        self._batch_signals = _BatchCheckSignals(self)
+        self._batch_signals.server_started.connect(self.server_started)
+        self._batch_signals.server_finished.connect(self._on_server_finished)
+        self._batch_signals.batch_finished.connect(self._on_batch_done)
+        self._batch_signals.error.connect(self._on_batch_error)
+
+        worker = BatchCheckWorker(
+            config=config,
+            all_server_names=all_server_names,
+            cancel_event=self._cancel_event,
+            signals=self._batch_signals,
+        )
+        self._pool.start(worker)
+        return True
+
+    def start_selected_checks(
         self,
         config: ConnectionConfig,
         server_names: Sequence[str],
-        test_method: TestMethod = TestMethod.SP_TESTLINKEDSERVER,
+        test_method: TestMethod = TestMethod.FOUR_PART_QUERY,
     ) -> bool:
-        """Queue background connectivity checks for all given linked servers."""
+        """Run individual checks in parallel for a subset of linked servers.
+
+        Returns False if a check is already running or the list is empty.
+        """
         if self._running or not server_names:
             return False
 
@@ -132,9 +256,9 @@ class CheckRunner(QObject):
         self._pending_count = len(server_names)
         self._running = True
 
-        self._task_signals = _CheckTaskSignals(self)
-        self._task_signals.started.connect(self.server_started)
-        self._task_signals.completed.connect(self._on_task_completed)
+        self._single_signals = _SingleCheckSignals(self)
+        self._single_signals.started.connect(self.server_started)
+        self._single_signals.completed.connect(self._on_task_completed)
 
         for name in server_names:
             task = _SingleServerCheckTask(
@@ -142,17 +266,36 @@ class CheckRunner(QObject):
                 server_name=name,
                 test_method=test_method,
                 cancel_event=self._cancel_event,
-                signals=self._task_signals,
+                signals=self._single_signals,
             )
             self._pool.start(task)
         return True
 
     def cancel(self) -> None:
-        """Signal any queued tasks not yet started to abort."""
+        """Signal any queued or in-flight tasks to abort."""
         self._cancel_event.set()
         self._pool.clear()
 
+    # ------------------------------------------------------------------
+    # Internal slots
+    # ------------------------------------------------------------------
+
+    def _on_server_finished(self, result: CheckResult) -> None:
+        with self._lock:
+            self._results.append(result)
+        self.server_finished.emit(result)
+
+    def _on_batch_done(self, results: List[CheckResult]) -> None:
+        self._running = False
+        self.batch_finished.emit(results)
+
+    def _on_batch_error(self, error_msg: str) -> None:
+        self._running = False
+        logger.error("Batch check worker error: %s", error_msg)
+        self.batch_finished.emit([])
+
     def _on_task_completed(self, result: CheckResult) -> None:
+        """Handler for individual (selected) server tasks."""
         self.server_finished.emit(result)
         done = False
         with self._lock:

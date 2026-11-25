@@ -51,7 +51,10 @@ class ConnectionConfig:
     driver: str = "ODBC Driver 18 for SQL Server"
     connection_timeout: int = 10
     query_timeout: int = 15
-    encrypt: str = "yes"  # "yes", "no", or "strict" for ODBC Driver 18
+    # "optional" works safely with both modern (Driver 13/17/18) and legacy drivers.
+    # "yes" or "strict" require ODBC Driver 13+ and a trusted server certificate.
+    # "no"  disables TLS entirely (use only in isolated/dev environments).
+    encrypt: str = "optional"
     trust_server_certificate: bool = True
 
     def to_safe_dict(self) -> dict:
@@ -86,7 +89,7 @@ class ConnectionConfig:
             driver=str(data.get("driver", "ODBC Driver 18 for SQL Server")),
             connection_timeout=max(1, int(data.get("connection_timeout", 10))),
             query_timeout=max(1, int(data.get("query_timeout", 15))),
-            encrypt=str(data.get("encrypt", "yes")),
+            encrypt=str(data.get("encrypt", "optional")),
             trust_server_certificate=bool(data.get("trust_server_certificate", True)),
         )
 
